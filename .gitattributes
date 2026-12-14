@@ -1,0 +1,5 @@
+# Preserve object offsets, archive checksums and NumPy byte streams on Windows.
+*.pdf binary
+*.zip binary
+*.npy binary
+*.npz binary
