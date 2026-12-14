@@ -1,0 +1,6 @@
+torch>=2.8
+transformers==5.20.1
+tokenizers==0.23.3
+huggingface_hub
+numpy
+pytest

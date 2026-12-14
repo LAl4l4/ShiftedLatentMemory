@@ -1,0 +1,68 @@
+{
+  "repo": "MedRAG/pubmed",
+  "revision": "33da3593d5756bc04c8909f170003c0b14197957",
+  "url": "https://huggingface.co/datasets/MedRAG/pubmed",
+  "note": "PubMed 2023 baseline snippets (title + abstract) as packaged by MedRAG",
+  "files": [
+    {
+      "split": "train",
+      "path": "chunk/pubmed23n0550.jsonl",
+      "size": 70467599,
+      "sha256": "9feb62c397ee8c9a5c9429baeba69f2284a383769fe3d6888c121fcc83ef5dec"
+    },
+    {
+      "split": "train",
+      "path": "chunk/pubmed23n0600.jsonl",
+      "size": 70841137,
+      "sha256": "4d093b88252fcb250ffd62eec2b8f3ef31f4d41013d930fa615792d5b71bc2c4"
+    },
+    {
+      "split": "train",
+      "path": "chunk/pubmed23n0650.jsonl",
+      "size": 73071806,
+      "sha256": "f27f7ee6738c6d96a41e75e3a254b07ee3761829f971acd7de217d045dcb2f8a"
+    },
+    {
+      "split": "train",
+      "path": "chunk/pubmed23n0700.jsonl",
+      "size": 71799036,
+      "sha256": "f2a573013d5fdbc96705b36d346553d36f559fdee397cf648dc234023c577d5e"
+    },
+    {
+      "split": "train",
+      "path": "chunk/pubmed23n0750.jsonl",
+      "size": 77429470,
+      "sha256": "f22d0b960ea54dda49997975ae4ef7dbea7948c8332f82e72b2d9f34e6dce0f2"
+    },
+    {
+      "split": "train",
+      "path": "chunk/pubmed23n0800.jsonl",
+      "size": 77104970,
+      "sha256": "8ebf239d0a6c52fb8d170d713fead37016897d4433a7d8906907a616467bde74"
+    },
+    {
+      "split": "train",
+      "path": "chunk/pubmed23n0850.jsonl",
+      "size": 78117209,
+      "sha256": "85337910d8798069862c91b2d5c3cdb85467577c0cb2c36b5329a217ce516f01"
+    },
+    {
+      "split": "train",
+      "path": "chunk/pubmed23n0900.jsonl",
+      "size": 82612112,
+      "sha256": "91e225a410d5aa68ddee5f3c82588cda3118463be665efd72d4e7375b98f5b35"
+    },
+    {
+      "split": "train",
+      "path": "chunk/pubmed23n0950.jsonl",
+      "size": 82871054,
+      "sha256": "948f073ec4973472c15f6d15ade4fb6f0b45496fe737e5d65aef83e8e9fcaef6"
+    },
+    {
+      "split": "eval",
+      "path": "chunk/pubmed23n0975.jsonl",
+      "size": 85401791,
+      "sha256": "595887a083b5c4ae794126ba7497514d55b681d66b69e33f8e055e7ea8960eed"
+    }
+  ]
+}

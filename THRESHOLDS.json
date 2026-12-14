@@ -1,0 +1,10 @@
+{
+  "locked": true,
+  "go": 0.80,
+  "mid": 0.50,
+  "primary_arm": null,
+  "primary_base": null,
+  "routing_min_coverage": 0.80,
+  "routing_max_top1pct": 0.10,
+  "note": "报告用的参考线和路由过关标准。保留率 = (Base - Shifted) / (Base - Oracle)，用留出集 NLL 计算。go / mid 是报告里分档用的参考线（>= go：继续推进；[mid, go)：中间结局；< mid：停下或改设计）。三个 shift 组（shift_strict / shift_rescore / shift_rescore_sum）并列报告、各自给档位；primary_arm / primary_base 留 null 时不给单一判定（填了则报告额外给出该组合的判定）。路由过关标准：训练结束时，在固定的 32 个评测窗口上（约 105 万次读取），Oracle 和该 Shifted 组的覆盖率都 >= routing_min_coverage、读取最多的前 1% 条目占比都 <= routing_max_top1pct（N=512² 时均匀读取约为 0.98 / 0.03）；不满足的组合保留率一律不算数。跑之前确认数值、locked 改成 true，再运行 colab/pack.py（locked=false 时 pack 会拒绝）。notebook 第一次启动时把它存一份到 Drive，之后若被改过就拒绝启动，保证一次运行里阈值不变。"
+}
