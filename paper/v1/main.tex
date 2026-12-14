@@ -1,0 +1,343 @@
+\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage{microtype,graphicx,booktabs,hyperref}
+\newcommand{\theHalgorithm}{\arabic{algorithm}}
+\usepackage[preprint]{icml2027}
+\usepackage{amsmath,amssymb,mathtools,amsthm}
+\newcommand{\titletext}{Shifted Latent Memory: Scaling Product-Key Lookup One Token Ahead}
+\icmltitlerunning{Shifted Latent Memory}
+\renewcommand{\today}{December 14, 2026}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\norm}{\operatorname{RMSNorm}}
+\newcommand{\sg}{\operatorname{sg}}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\topk}{\operatorname{TopK}}
+\newcommand{\tr}{\operatorname{tr}}
+\newcommand{\G}{\mathcal{G}}
+% The public preprint uses the author's name alone for correspondence.
+\makeatletter
+\def\icmlcorrespondingauthor@text{Qiran Li}
+\makeatother
+\begin{document}
+\twocolumn[
+\icmltitle{Shifted Latent Memory: Scaling Product-Key Lookup One Token Ahead}
+\begin{icmlauthorlist}
+\icmlauthor{Qiran Li}{ind}
+\end{icmlauthorlist}
+\icmlaffiliation{ind}{Independent researcher}
+\icmlkeywords{language modeling, product-key memory, conditional computation, sparse retrieval}
+\vskip 0.3in
+]
+\printAffiliationsAndNotice{}
+\hypersetup{pdftitle={\titletext},pdfauthor={Qiran Li},pdfsubject={Preprint v1, December 2026}}
+
+\begin{abstract}
+Can a language model use a larger memory if it must choose what to fetch before seeing the current token?
+Shifted Latent Memory selects product-key addresses from the previous hidden state and lets the current state attend only to the selected rows.
+We parameterize each value as a sum over nested cells of the product-key grid, which lets us fold the trained values into a single table for lookup.
+On a frozen Qwen3-0.6B-Base model with 3.12 million adaptation tokens and 32 candidates per position, expanding a flat table from 64 to 65,536 rows raises validation loss by 0.66 millinats per token, while the same expansion with hierarchical values lowers it by 3.57.
+Separators and chunk starts account for 62.5\% of this gain from expansion, and the gain on interior tokens alone is 1.29 millinats.
+These single-seed results measure the quality cost of choosing addresses early and leave end-to-end prefetch speedups open.
+\end{abstract}
+
+\section{Introduction}
+
+A decoder with a large external table faces a timing problem. If its query comes from a hidden state halfway through the network, it must first compute that state, then fetch the selected vectors, then finish the forward pass. A small read budget limits how many bytes move. It does little to determine when the first byte can move.
+
+Consider choosing the rows one position earlier. By the time a decoder samples token $x_t$, it has already computed the hidden state at position $t-1$. A lookup based on that state can start before $x_t$ is known. The price is easy to see in a prefix such as \emph{the capital of}. The decoder must commit to a candidate set before it knows which country comes next. Once it sees the country, it can change the weights assigned to those candidates, but it cannot fetch a missing row.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{capacity.pdf}
+\caption{\textbf{Table size matters differently under early selection.}
+Each point is a separately trained memory with the same token budget and 32 selected leaves. Higher is better. The blue circles and orange squares nearly coincide at the three largest sizes. Figure~\ref{fig:steps} gives paired uncertainty for the early curves.}
+\label{fig:main}
+\end{figure}
+
+This constraint changes what we want from memory capacity. A larger bank can store finer distinctions. At a fixed training budget, it also spreads the same number of selections across more rows. In a standard product-key memory (PKM), two nearby addresses can receive entirely independent value updates \citep{pkm}. Can the model share evidence between rows during training while still reading only the rows it chose early?
+
+We study this question with \emph{Shifted Latent Memory} (SLM). We separate the state that chooses addresses from the state that reads their contents. This gives us a controlled comparison to an ordinary current-position selector with the same attention and gate. We then use the two coordinates of a product key to share value parameters across nested rectangular blocks. We call this parameterization \emph{hierarchical PKM} (H-PKM). At deployment each address can hold the sum of its own parameters and those of its ancestors. The reader sees a single table.
+
+Figure~\ref{fig:main} shows the key comparison. With early selection, expanding a flat table by a factor of 1,024 leaves it worse than the smallest table. With hierarchical values the same expansion improves loss over four of five successive size increases, with a plateau in the middle. At 65,536 rows the hierarchical model lowers loss by 4.45 millinats per token relative to the early flat model. Waiting for the current token buys the flat model almost exactly the same improvement, 4.41 millinats.
+
+Two comparisons help interpret this result. First, when both models use the hierarchy, waiting for the current token still buys 3.09 millinats. Second, a separate learning-rate experiment shows how strongly the result depends on the scale of value updates. We therefore study a training recipe for early lookup and quantify its costs. The experiments use synchronous evaluation throughout.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{address.pdf}
+\caption{\textbf{What must be known before the current token arrives?} (A) The previous state fixes both the row identifiers and the selection scores. The current state attends to the returned rows and controls the residual gate. (B) A $16^2$ table has three training levels. With zero-based indices, row $(13,6)$ shares a parent with the other three cells in the shaded block. The three selected vectors can be summed offline for each leaf.}
+\label{fig:method}
+\end{figure*}
+
+\section{Selecting Memory One Token Ahead}
+\label{sec:early}
+Let $h_t\in\R^d$ be the input to a fixed decoder layer at position $t$, before memory injection. It depends on $x_0,\ldots,x_t$ and contributes to the prediction of $x_{t+1}$. We take the query from $h_u$, where $u=t-1$ for \emph{early} selection and $u=t$ for \emph{current} selection. The latter is a causal reference model. Both models see $x_t$ during readout. At the first position of each window the early model injects zero.
+
+\subsection{Selecting a Set of Rows}
+We calibrate channel means $\mu$ and standard deviations $\sigma$ of normalized states once on training text. We hold them fixed so that computing a query never requires statistics from other positions in the evaluation window. We split
+\begin{equation}
+(q_u^1,q_u^2)=W_q\big((\norm(h_u)-\mu)/\sigma\big)
+\end{equation}
+into two vectors of equal width. Two learned banks each contain $n$ subkeys. For indices $0\leq i,j<n$ we score their Cartesian product by
+\begin{equation}
+s_u(i,j)=\tau\big(\cos(q_u^1,K_i^1)+\cos(q_u^2,K_j^2)\big),
+\label{eq:score}
+\end{equation}
+with a learned positive scale $\tau$. The candidate set $I_t$ consists of the $k$ highest scoring pairs. We keep the best $\min(n,k)$ indices on either axis before scoring their combinations \citep{pkm}. An omitted index has at least $k$ alternatives with no lower score even if we hold the other coordinate fixed. This gives an exact top-$k$ set up to ties.
+
+For early selection, both $I_t$ and the scores $s_{t-1}(r)$ for $r\in I_t$ are functions of the prefix through $x_{t-1}$. An implementation can issue all row requests at that point. It never needs a second request conditioned on $x_t$ (Figure~\ref{fig:method}A). How much computation overlaps the fetch depends on the decoder and memory system.
+
+\subsection{Reading a Fixed Set}
+We adapt the grouped-query reader and zero-valued attention sink of \citet{lngram}. Let $E_r$ denote the effective value at address $r$. Each read head $a$ forms a query $Q_a$ from $\norm(h_t)$. A key projection shared by the heads in group $g(a)$ maps $\norm(E_r)$ to $B_{g(a),r}$. For each candidate the logit is
+\begin{align}
+\ell_{a,r}&=\frac{Q_a^\top B_{g(a),r}}{\sqrt{d_a}}+s_u(r)-c_u,\\
+c_u&=\sg\big(\max_{r'\in I_t}s_u(r')\big).
+\end{align}
+Here $\sg$ stops the gradient. The offset places the best selection score at zero relative to a learned sink logit $b_a$. Applying softmax over the $k$ logits and $b_a$ gives weights $w_{a,r}$ and $w_{a,\emptyset}$. The sink returns zero. Keeping the selected scores in the logits gives the router a loss gradient even though the top-$k$ indices are discrete.
+
+Head $a$ reads a disjoint channel slice $E_r^{(a)}$. With $R=\norm$, we combine the heads and apply a channel-wise gate.
+\begin{align}
+m_t &= \operatorname{concat}_a\Big(\sum_{r\in I_t} w_{a,r}E_r^{(a)}\Big),\\
+\alpha_t &= \operatorname{sigmoid}\big(W_g[R(h_t),R(m_t)]+b_g\big),\\
+h'_t &= h_t+\alpha_t\odot m_t .
+\end{align}
+All variants use this same reader. Changing $u$ changes the information available to the selector, including its score bias, while preserving the reader's access to the current state.
+
+\section{Hierarchical Product-Key Values}
+\label{sec:hier}
+A flat table assigns an independent vector to each pair $(i,j)$. H-PKM keeps the subkeys and the global ranking in Eq.~\ref{eq:score}. It introduces a hierarchy only in the values.
+
+\subsection{One Address, Several Training Resolutions}
+For powers of two $n\geq8$ the levels have side lengths $\mathcal S_n=\{1\}\cup\{2^j:3\leq j\leq\log_2 n\}$. Each level stores a table $V_s\in\R^{s\times s\times d}$. Integer division maps a leaf to its cell at each level.
+\begin{align}
+\pi_s(i,j)&=\big(\lfloor si/n\rfloor,\lfloor sj/n\rfloor\big),\\
+E_{i,j}&=\sum_{s\in\mathcal S_n} V_s[\pi_s(i,j)].
+\label{eq:sum}
+\end{align}
+The $s=1$ term is common to every row. Two leaves in the same $8^2$ cell share that cell's vector and may differ at any finer level. Multiple leaves in a top-$k$ set can share a parent. Each keeps its own score and position in the reader.
+
+We initialize $V_8$ randomly and all other levels at zero. Thus leaves with the same $8^2$ parent initially return identical values. The global top-$k$ search still runs over $n^2$ distinct addresses. Copying the values of a small table into a larger one does not preserve the small model's predictions, since several leaves may represent one parent in the retrieved set. No trained weights pass between sizes.
+
+\subsection{Which Updates Do Two Rows Share?}
+The distinction between lookup and learning can be made precise. Write $g_r=\partial\mathcal L/\partial E_r$ for the total gradient on the effective row, including its use in the attention keys. For cell $b$ at level $s$, the chain rule gives
+\begin{equation}
+\frac{\partial\mathcal L}{\partial V_s[b]} =
+\sum_{r:\,\pi_s(r)=b}g_r .
+\label{eq:chain}
+\end{equation}
+For a plain gradient step with rate $\eta$ at every level, substituting Eq.~\ref{eq:chain} into Eq.~\ref{eq:sum} yields
+\begin{align}
+\Delta E_r&=-\eta\sum_{r'} C(r,r')g_{r'},\\
+C(r,r')&=\sum_{s\in\mathcal S_n}
+\mathbf 1\{\pi_s(r)=\pi_s(r')\}.
+\label{eq:sharing}
+\end{align}
+An unselected row can change through a shared ancestor. The diagonal $C(r,r)$ also grows with the number of levels. For example, a single nonzero gradient at $n=16$ changes its own row by three copies of the step, its three siblings by two copies, and every other row by one. Sharing and step size change together.
+
+Our experiments use row-wise Adagrad. Equation~\ref{eq:chain} still holds, but each cell scales its aggregate gradient by its own history. The integer coefficients in Eq.~\ref{eq:sharing} describe plain gradient descent only. Moreover, neighboring subkey indices have no prescribed semantic relation. Gradients pooled in a cell can reinforce or cancel each other.
+
+\subsection{Folding for Lookup}
+For fixed weights, materialize a table $F$ by evaluating Eq.~\ref{eq:sum} once per leaf. The selector depends only on the query and subkeys. For a given input it therefore selects the same indices before and after folding. Since the reader receives the same $E_r=F[r]$ before normalization, its keys, attention weights and gate agree in exact arithmetic. Conversely, setting only $V_n=F$ and all ancestors to zero represents any flat table. Both forms have the same function class at fixed $n$.
+
+Training stores $\sum_{s\in\mathcal S_n}s^2=(4n^2-61)/3$ rows, compared with $n^2$ after folding. For $n=256$ these counts are 87,361 and 65,536. The deployed reader requests $k$ rows in either case. The cost of scoring subkeys still grows with $n$, and the bytes per row depend on storage precision. Appendix~\ref{app:fold} tests the fold on saved weights.
+
+\section{Experimental Design}
+\label{sec:design}
+\paragraph{Model and text.}
+We freeze Qwen3-0.6B-Base \citep{qwen} and insert one memory at the input of decoder block 14 (zero-based). We train only the memory module, including its selector, reader and gate. The model width is 1,024. We use a 17-domain subset of the Pile \citep{pile} from \href{https://huggingface.co/datasets/monology/pile-uncopyrighted}{\texttt{monology/pile-uncopyrighted}}. All runs use the same training stream and 1,955 nonoverlapping validation windows of length 1,024. Each window yields 1,023 next-token predictions, for a total of 1,999,965. Appendix~\ref{app:protocol} describes sampling and optimization.
+
+\paragraph{Fixed token budget.}
+We cross two selection times (early and current), two value parameterizations (flat and hierarchical), and six side lengths ($8,16,32,64,128,256$). We train all 24 configurations independently for 381 updates of 8,192 input tokens each, or 3,121,152 tokens. Every model selects 32 leaves per eligible position. The training budget fixes tokens and optimizer steps. Larger tables and extra levels change the number of trainable parameters and the training cost.
+
+\paragraph{Fixed mean exposure.}
+A second sweep asks how loss changes when we also give larger tables more data. With $D$ input tokens, define the nominal mean number of selections per leaf as
+\begin{equation}
+\bar e = D k / n^2 .
+\end{equation}
+We set $\bar e$ near 24,400 by increasing $D$ with $n^2$, rounding to full updates. The early selector skips the first position, so the actual mean across leaves is $1023/1024$ of this count. Individual rows can differ substantially in both selection frequency and attention mass. We use five additional runs and reuse the $64^2$ early hierarchical run.
+
+\paragraph{Metric and uncertainty.}
+The frozen backbone has mean negative log-likelihood (NLL) $L_0=2.114500$ nats per token. We report the gain $\G=1000(L_0-L)$ in millinats per token. A positive difference in gains means a reduction in NLL. For comparisons we resample the same indices across conditions for 4,000 bootstrap draws of 1,955 windows each and report the 2.5th and 97.5th percentiles. These are pointwise intervals over evaluation windows for fixed models. They exclude training variation and may understate uncertainty when nearby windows share documents. We use one training seed (42) and one NVIDIA L4 for the main sweeps.
+
+\begin{table}[t]
+\caption{\textbf{Fixed-budget gains over the frozen backbone} in millinats per token. Each column shares the same reader architecture. Every row quadruples the number of leaf addresses relative to the preceding row.}
+\label{tab:main}
+\centering
+\small
+\begin{tabular}{@{}r rr rr@{}}
+\toprule
+&\multicolumn{2}{c}{Early selection}&\multicolumn{2}{c}{Current selection}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Rows & Flat & Hier. & Flat & Hier.\\
+\midrule
+$8^2$   & 7.959 & 8.191 & 8.987 & 9.295\\
+$16^2$  & 6.760 & 9.104 & 8.922 & 10.711\\
+$32^2$  & 6.439 & 10.345 & 9.635 & 12.675\\
+$64^2$  & 6.858 & 10.332 & 10.314 & 13.463\\
+$128^2$ & 7.067 & 11.079 & 11.086 & 14.290\\
+$256^2$ & 7.303 & 11.757 & 11.711 & 14.850\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Results}
+\subsection{Does Early Lookup Benefit from More Rows?}
+Increasing $n$ from 8 to 256 raises loss by 0.656 millinats for the early flat model and lowers it by 3.566 for the early hierarchical model (Table~\ref{tab:main}). To separate the effect of expansion from any advantage already present at the smallest size, we compare changes in gain for the two early selectors. Let $H_n$ and $F_n$ denote their respective gains. The contrast
+\begin{equation}
+(H_{256}-H_8)-(F_{256}-F_8)=4.222
+\end{equation}
+has a paired 95\% interval of $[3.906,4.531]$ millinats. Dropping the first 32 predictions of every window leaves a contrast of 4.060 $[3.743,4.361]$. Thus the first few predictions, where the reader has little context, account for only a small part of this contrast.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{steps.pdf}
+\caption{\textbf{Where expansion helps early selection.} Each point compares two independently trained models. Positive values favor the larger table. Bars show paired 95\% window bootstrap intervals. Both parameterizations improve at the last two expansions.}
+\label{fig:steps}
+\end{figure}
+
+The endpoint comparison hides a change in direction (Figure~\ref{fig:steps}). The flat model loses ground through $32^2$, then improves at all three remaining expansions. The hierarchical model improves through $32^2$, is essentially unchanged at $64^2$ ($-0.013$, interval $[-0.149,0.120]$), then gains 0.747 and 0.678 millinats at the next two sizes. From $64^2$ to $256^2$ alone, the improvements are 1.424 for hierarchical values and 0.445 for flat values. Their difference is 0.980 $[0.790,1.164]$. The larger endpoint improvement therefore extends beyond the initial decline of the flat model.
+
+\subsection{What Does Waiting for the Current Token Buy?}
+At $256^2$, the early hierarchical model reaches an NLL of 2.102743. The current flat model reaches 2.102788. Their difference in gain is 0.045 millinats $[-0.178,0.258]$. The analogous differences at $64^2$ and $128^2$ are 0.018 and $-0.007$. The close point estimates explain the overlap in Figure~\ref{fig:main}. The intervals allow differences in either direction.
+
+This comparison changes both timing and parameterization. Holding the parameterization fixed clarifies the cost of early selection. At $256^2$, switching from early to current selection improves the flat model by 4.408 millinats and the hierarchical model by 3.094. The timing gap shrinks by 1.315 $[1.081,1.544]$, about 30\%. The current selector itself gains 3.139 $[2.876,3.405]$ from hierarchical values. A substantial part of the advantage therefore carries over to ordinary current-token retrieval.
+
+\begin{table}[t]
+\caption{\textbf{Joint growth of data and capacity.} Early hierarchical lookup with approximately 24,400 nominal selections per leaf. Inputs are in millions. Intervals refer to gains over the frozen model in millinats per token.}
+\label{tab:exposure}
+\centering
+\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Rows & Steps & Inputs & Gain & 95\% interval\\
+\midrule
+$8^2$ & 6 & 0.049 & $-0.735$ & $[-0.850,-0.623]$\\
+$16^2$ & 24 & 0.197 & 0.846 & $[0.775,0.919]$\\
+$32^2$ & 95 & 0.778 & 5.291 & $[4.993,5.592]$\\
+$64^2$ & 381 & 3.121 & 10.332 & $[9.712,10.926]$\\
+$128^2$ & 1,524 & 12.485 & 16.014 & $[15.031,16.985]$\\
+$256^2$ & 6,096 & 49.938 & 19.804 & $[18.626,20.946]$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Increasing Training Data with Capacity}
+When data grow with table size, the early hierarchical gain increases at each step (Table~\ref{tab:exposure}). The shortest run, just six updates, performs worse than the frozen model. At the largest size, the 49.94M-token run reaches an NLL of 2.094696. Holding this size fixed and increasing training from 381 to 6,096 updates buys 8.047 millinats $[7.522,8.590]$. That exceeds the entire 3.566-millinat gain from expanding the table at 381 steps. The diagonal sweep measures how the method uses a larger joint budget. Only the fixed-budget comparison isolates expansion from additional training tokens.
+
+\subsection{Where in the Text Does Expansion Help?}
+\label{sec:interior}
+A window boundary and a text boundary are different events. The validation stream concatenates sampled chunks with explicit end-of-text tokens. A model can anticipate a separator or recognize the opening of a new chunk halfway through a window. Excluding the first 32 predictions of a window leaves many such targets in place.
+
+We therefore partition the scored targets in a post hoc check (Table~\ref{tab:where}). We first set aside end-of-text tokens, then the first 32 tokens of each chunk. Of the remaining targets we set aside the first 32 prediction positions of each window. We call the rest \emph{interior} targets. For each group we sum the difference between the small and large model losses on that group and divide by the number of targets in the entire evaluation. These contributions sum to the endpoint gain up to rounding.
+
+\begin{table}[t]
+\caption{\textbf{Contributions to the early expansion gain.} Each entry is the contribution of one disjoint target group to the change from $8^2$ to $256^2$, in millinats per token of the full stream. Positive values favor expansion.}
+\label{tab:where}
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Target group & Count & Flat & Hier.\\
+\midrule
+Separator & 1,558 & $-0.352$ & 0.673\\
+Chunk start & 49,877 & $-0.100$ & 1.556\\
+Other window start & 61,143 & $-0.108$ & 0.121\\
+Interior & 1,887,387 & $-0.095$ & 1.217\\
+\midrule
+All targets & 1,999,965 & $-0.656$ & 3.566\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Separators and chunk starts together account for 2.57\% of predictions and 62.5\% of the improvement from expanding the early hierarchical model. This concentration matters when extrapolating to continuous text. The flat model also loses most of its ground on these two groups.
+
+On interior targets alone, dividing by the interior count, expansion still lowers loss by 1.290 millinats for hierarchical values. We resample 1,555 source documents with replacement, keeping all retained targets of each sampled document together and recomputing token-weighted means. The paired 95\% interval is $[1.040,1.564]$ across 4,000 draws. The flat change is $-0.101$ $[-0.319,0.108]$ in gain units. The difference between expansion gains remains positive at 1.391 $[1.142,1.672]$.
+
+The interior result varies by source. On the English Wikipedia subset the early hierarchical model gains 9.30 millinats from expansion. On the much larger PubMed Central subset it gains only 0.11, and on GitHub it loses 0.15. These descriptive comparisons motivate evaluation on other mixtures before treating the average as a general property of text.
+
+\subsection{What Does the Hierarchy Cost?}
+At $256^2$, the early flat model has 70.52M trainable parameters and the early hierarchical model has 92.87M, including the router and reader. The logged training times for 381 updates are 309 and 398 seconds on the L4. The hierarchy thus costs about 29\% more training time in this comparison. Folding removes the additional value accesses at deployment.
+
+\section{What Drives the Improvement?}
+\label{sec:diagnostics}
+We use a separate $64^2$ pilot to examine two possible explanations. The pilot uses the same backbone, examples, global batch and step count on an RTX 4060 Laptop GPU. It accumulates four microbatches of two windows, changing the batches used for the auxiliary losses. All comparisons in this section use their own local controls.
+
+\paragraph{Is the global row sufficient?}
+We mask levels in one early hierarchical checkpoint and recompute the entire reader on the validation windows (Table~\ref{tab:mask}). Zeroing all values raises NLL by 10.296 millinats. Keeping just $V_1$ recovers 1.666 of those millinats. In the reverse direction, removing only $V_1$ costs 0.840. A shared vector can still have a position-dependent effect because both sink mass and gating depend on the input.
+
+\begin{table}[t]
+\caption{\textbf{Masking trained values at evaluation.} Each row uses the same early $64^2$ pilot checkpoint. The change in loss, in millinats per token, is relative to its own unmasked evaluation.}
+\label{tab:mask}
+\centering
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Levels kept & NLL & Increase\\
+\midrule
+All & 2.104313 & 0.000\\
+All except $1$ & 2.105154 & 0.840\\
+$1,8,16,32$ & 2.105584 & 1.271\\
+$1,8,16$ & 2.108052 & 3.739\\
+$1,8$ & 2.110442 & 6.129\\
+$1$ & 2.112944 & 8.630\\
+None & 2.114610 & 10.296\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Dropping the three finest levels together costs 6.129 millinats $[5.696,6.550]$, or 59.5\% of the full-to-zero difference. The model uses information in the fine levels even after the coarse levels have been trained jointly with them. Masking a value changes its attention key as well as the vector returned. These effects depend on which other levels remain active and cannot be added as independent contributions.
+
+\paragraph{Does reducing the step size preserve the gain?}
+With a peak value learning rate of 0.1 per level, the pilot improves on its flat counterpart by 3.703 millinats $[3.434,3.973]$. With a rate of 0.02 at each of five levels, the difference falls to $-0.036$ $[-0.161,0.090]$. Dividing the rate by five scales down both the diagonal and the shared updates in the simple model of Eq.~\ref{eq:sharing}. Under Adagrad it cannot equalize every effective update. This sensitivity leaves several explanations open, including a larger effective step, a different initialization and useful sharing between leaves. A flat model initialized from the identical folded table and tuned over a comparable rate grid would help distinguish them.
+
+\section{Related Work}
+
+\paragraph{Sparse memory in language models.}
+\citet{pkm} introduced product keys for efficient exact search. \citet{resm} added a parallel memory residual to a pretrained feed-forward layer. \citet{memory} studied large memory layers in models trained at substantially larger data budgets, and \citet{laws} measured the joint effects of sparse capacity, active parameters and training tokens. We ask how a fixed candidate budget interacts with the timing of the query in frozen-backbone adaptation.
+
+\paragraph{When addresses become available.}
+Engram uses deterministic token-sequence addresses for prefetching \citep{engram}. Lngram v2 derives discrete codes from hidden states and uses attention with a zero-valued sink \citep{lngram}. We use a related reader with a learned product-key score bias. Edge0 commits to a predicted expert route one token ahead and implements SSD streaming for mixture-of-experts inference \citep{edge}. SLM applies early commitment to a candidate set of memory vectors. The current token can still control how each vector enters the residual stream.
+
+\paragraph{Hierarchical sharing.}
+\citet{tree} express classifier weights as sums over paths in a class tree. \citet{apple} retrieve parameter blocks along a hierarchy of document clusters. The closest parameterization is Yggdrasil, which sums residuals along expert paths and materializes recurrent expert parameters for inference \citep{ygg}. H-PKM adapts this principle to the two coordinates of a product key. A single global search selects multiple leaves. Their ancestors share training updates without routing any tokens. Our empirical question concerns the interaction between this sharing scheme and one-token-early selection.
+
+\section{Limitations and Conclusion}
+The results cover one frozen backbone, one insertion depth, one text mixture and one seed. We used the validation stream during development. A fresh test set and repeated training runs are necessary to assess generalization. The comparison holds selected leaf count fixed while changing parameter count, hierarchy depth and training work. In particular, the results do not identify a universal scaling law or establish that neighboring subkeys form semantic groups.
+
+Early selection changes a dependency in the decoder. All measurements here keep the tables on the GPU. A deployment must still finish address computation, transfer rows and manage contention before the reader needs them. At $d=1024$ and $k=32$, a packed BF16 payload alone is 64 KiB per eligible token. Latency, physical bytes transferred and throughput remain to be measured.
+
+In this study, training the values hierarchically changes the outcome of a 1,024-fold expansion. The early flat model ends up worse than it started, while the early hierarchical model improves at four of five expansions. Most of its gain comes from separators and chunk starts. A smaller gain persists on interior text. At the largest sizes, early hierarchical lookup approaches the current flat baseline, yet the current hierarchical model retains a measurable advantage.
+
+\section*{Impact Statement}
+Training a larger bank of retrievable vectors may increase the risk of retaining rare or sensitive strings from the adaptation corpus. Validation loss does not measure extraction risk or factual reliability. The additional training cost also matters when comparing this approach with a smaller memory. The accompanying analysis uses window-level loss summaries and contains no text from the corpus.
+
+\section*{AI Disclosure}
+OpenAI Codex assisted with writing code, analyzing experiments, reviewing the literature, preparing figures and drafting this manuscript.
+
+\onecolumn
+\bibliographystyle{icmlnat}
+\bibliography{references}
+
+\clearpage
+\appendix
+\section{Replication Details}
+\label{app:protocol}
+\paragraph{Data and order.}
+We take the first 400,000,000 compressed bytes of the first training shard of \texttt{monology/pile-uncopyrighted}, discarding an incomplete trailing record. The validation pool uses the complete validation shard. We exclude exact document overlaps after whitespace normalization from the training pool and deduplicate sampled chunks. Long documents are split near whitespace at about 16,000 characters. We sample chunks without reweighting domains, first for validation and then for training, and append the Qwen end-of-text token to each sampled chunk. The streams contain 50,003,662 training and 2,002,787 validation tokens. We shuffle nonoverlapping length-1,024 training windows after choosing a random initial offset. All main runs share the same order. Validation starts at offset zero and discards the incomplete final window. Our first-32 sensitivity check removes prediction offsets 0 through 31 from each window. It does not remove internal document boundaries.
+
+\paragraph{Calibration and initialization.}
+Each run estimates the fixed normalization statistics on 64 evenly spaced training windows (65,536 input tokens). The step budgets count optimizer inputs and exclude this common calibration pass. We add $10^{-5}$ to each variance before taking its square root. The 512-dimensional selection query splits into two 256-dimensional halves. We initialize $W_q$ and flat table entries with independent zero-mean Gaussian draws of standard deviation $d^{-1/2}$, and the two subkey banks uniformly on $[-1/16,1/16]$. We normalize each subkey and query half to unit length. The initial scale is $\tau=10$. All hierarchical models use a dedicated random generator (seed 1234) for the same $8^2$ initialization, with standard deviation $d^{-1/2}$. The reader uses eight query heads and two key heads with $d_a=64$. Each query head reads 128 value channels. The read query projection, sink logits, gate weights and gate biases start at zero. The read key projection uses a separate Gaussian initialization (seed 20261212). The initial gate is 0.5 in each channel.
+
+\paragraph{Objective and optimizers.}
+We add two auxiliary terms to next-token cross-entropy, each weighted by 0.1. For each axis let $f_i$ denote the fraction of selected coordinates equal to $i$, and $p_i$ the average softmax probability of subkey $i$ under the scaled cosine scores on that axis. We average $n\sum_i f_i p_i$ across axes, following the load-balancing form of \citet{switch}. We detach the counts and the temperature in this term. For the other term let $C$ be the centered covariance of the unit query halves for one axis. We average $-\log((\tr C)^2/\|C\|_F^2)$ across axes. For early selection both terms use query positions 0 through 1,022. Neither term enters the forward prediction.
+
+We use AdamW for dense parameters with peak learning rate 0.001, moments $(0.9,0.999)$, no weight decay and gradient norm clipping at 1. The sparse optimizer coalesces gradients for each value row $v$, updates a scalar accumulator $A_v\leftarrow A_v+\|g_v\|_2^2/d$, and subtracts $\eta g_v/(\sqrt{A_v}+10^{-8})$ from that row. The main runs use a peak $\eta=0.1$ at every level. We compute updates in FP32 and stochastically round values to BF16 on writeback. Both schedules warm up linearly for $\min(200,\lfloor S/5\rfloor)$ steps given $S$ total steps, then follow a cosine schedule toward 10\% of the peak.
+
+\paragraph{Evaluation and records.}
+The main runs use compiled decoder blocks and a fused training loss. We compute validation NLL with FP32 logits and store window sums separately from the half-precision per-token losses used in both position sensitivity analyses. The per-token files give an early hierarchical expansion gain of 3.56649 millinats versus 3.56615 from the window sums. The pilot masking experiment reloads a BF16 checkpoint and evaluates without compilation. Its unmasked NLL of 2.104313 differs slightly from the end-of-training pilot evaluation of 2.104162. We use the former as the reference for every mask. The source supplement includes the input revisions, paired window summaries, per-run resource measurements and code to recompute the comparisons.
+
+\section{Numerical Check of Folding}
+\label{app:fold}
+We check all 4,096 addresses in each of two trained $64^2$ pilot checkpoints, one per selection time. For each checkpoint we independently expand the parent arrays by repeating their rows and columns to the leaf resolution, then add them to the leaf array in the same order as the reader (leaf first, followed by sides 1, 8, 16 and 32). The maximum absolute difference from direct indexed lookup is zero in FP32 for both checkpoints. Casting the result to BF16 gives relative Frobenius errors of 0.001671 for early selection and 0.001668 for current selection. This check concerns stored values. The reported NLLs use the original multi-level computation. Quantifying loss after casting and measuring decoder latency require separate experiments.
+\end{document}
+

@@ -1,0 +1,55 @@
+"""Reproduce contrasts in millinats per token with only NumPy."""
+from pathlib import Path
+import csv
+import numpy as np
+ROOT = Path(__file__).resolve().parent
+W = dict(np.load(ROOT/"windows.npz", allow_pickle=False))
+sides = [8,16,32,64,128,256]
+steps = [6,24,95,381,1524,6096]
+def key(t, p, n, s=381):
+    return f"{t}-{p}{n}-s{s}"
+def gain(t,p,n,s=381,tail=False):
+    suffix = "_tail" if tail else ""
+    return 1000*(W["frozen"+suffix]-W[key(t,p,n,s)+suffix])
+def analyse():
+    idx = np.random.default_rng(2026).integers(0,1955,(4000,1955),dtype=np.int32)
+    rows=[]
+    def contrast(name,z):
+        lo,hi = np.quantile(z[idx].mean(axis=1),[.025,.975])
+        rows.append([name,*[f"{x:.6f}" for x in (z.mean(),lo,hi)]])
+    for tail in [False,True]:
+        def g(n,t="strict",p="hier",s=381):
+            return gain(t,p,n,s,tail)
+        def add(label,z):
+            contrast(label+(" tail" if tail else ""),z)
+        for n,s in zip(sides,steps):
+            add(f"exposure {n}",g(n,s=s))
+            for t in ["strict","oracle"]:
+                for p in ["flat","hier"]:
+                    add(key(t,p,n),g(n,t,p))
+                    if n>8:
+                        add(f"adjacent {t} {p} {n}",g(n,t,p)-g(n//2,t,p))
+                add(f"hier over flat {t} {n}",g(n,t)-g(n,t,"flat"))
+            add(f"early hier over current flat {n}",g(n)-g(n,"oracle","flat"))
+            add(f"current over early hier {n}",g(n,"oracle")-g(n))
+            add(f"current over early flat {n}",g(n,"oracle","flat")-g(n,p="flat"))
+            add(f"gap reduction {n}",g(n)-g(n,p="flat")-g(n,"oracle")+g(n,"oracle","flat"))
+        for lo in (8,64):
+            h=g(256)-g(lo)
+            f=g(256,p="flat")-g(lo,p="flat")
+            add(f"early hier from {lo}",h)
+            add(f"early flat from {lo}",f)
+            add(f"interaction from {lo}",h-f)
+        add("longer at 256",g(256,s=6096)-g(256))
+    for k in W:
+        if k.startswith("abl-"):
+            contrast(k,1000*(W[k]-W["abl-none"]))
+        if k.startswith("local-strict") and not k.endswith("_tail"):
+            contrast(k,1000*(W["local-strict-n64-s381"]-W[k]))
+    with (ROOT/"contrasts.csv").open("w",newline="",encoding="utf8") as f:
+        w=csv.writer(f)
+        w.writerow(["comparison","mnat","lower_95","upper_95"])
+        w.writerows(rows)
+if __name__=="__main__":
+    analyse()
+
