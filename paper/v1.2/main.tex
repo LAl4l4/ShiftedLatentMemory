@@ -1,0 +1,373 @@
+\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage{microtype,graphicx,booktabs,hyperref}
+\newcommand{\theHalgorithm}{\arabic{algorithm}}
+\usepackage[preprint]{icml2027}
+\usepackage{amsmath,amssymb,mathtools,amsthm}
+\newcommand{\titletext}{Shifted Latent Memory: Scaling Product-Key Lookup One Token Ahead}
+\icmltitlerunning{Shifted Latent Memory}
+\renewcommand{\today}{December 14, 2026}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\norm}{\operatorname{RMSNorm}}
+\newcommand{\sg}{\operatorname{sg}}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\topk}{\operatorname{TopK}}
+\newcommand{\tr}{\operatorname{tr}}
+\newcommand{\G}{\mathcal{G}}
+% The public preprint uses the author's name alone for correspondence.
+\makeatletter
+\def\icmlcorrespondingauthor@text{Qiran Li}
+\makeatother
+\begin{document}
+\twocolumn[
+\icmltitle{Shifted Latent Memory: Scaling Product-Key Lookup One Token Ahead}
+\begin{icmlauthorlist}
+\icmlauthor{Qiran Li}{ind}
+\end{icmlauthorlist}
+\icmlaffiliation{ind}{Independent researcher}
+\icmlkeywords{language modeling, product-key memory, conditional computation, sparse retrieval}
+\vskip 0.3in
+]
+\printAffiliationsAndNotice{}
+\hypersetup{pdftitle={\titletext},pdfauthor={Qiran Li},pdfsubject={Preprint v1.2, December 2026}}
+
+\begin{abstract}
+A language model can read a few vectors per token from a large table, but fetching them from slower storage may stall decoding. We introduce Shifted Latent Memory (SLM), which selects rows one token in advance and uses the current token to weight them. On frozen Qwen3-0.6B-Base, SLM improves prediction at all six sizes tested, yet expanding a flat table yields no net gain. Our hierarchical variant, SLM-H, shares updates across rows during training and folds into a flat table for inference. Expanding SLM-H from 64 to 65,536 rows reduces validation loss by 3.57 millinats per token at a fixed budget of 32 rows per read and 3.12 million training tokens. At the largest size, SLM-H preserves 79.2\% of the gain over the frozen decoder achieved by its current-token counterpart. We evaluate prediction quality with GPU-resident tables.
+\end{abstract}
+
+\section{Introduction}
+
+Increasing the depth of a dense Transformer can improve prediction, but each new layer adds work to every decoding step \citep{kaplan}. Product-key memory (PKM) lets a model learn a large collection of vectors while consulting only a few per token \citep{pkm,memory}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{capacity.pdf}
+\caption{\textbf{Memory capacity and selection timing.} Validation loss reduction relative to frozen Qwen3-0.6B-Base. Solid lines select rows one token early, dashed lines at the current token. All models retrieve 32 rows per eligible position and train on the same 3.12 million tokens.}
+\label{fig:main}
+\end{figure}
+
+If the table outgrows GPU memory, inexpensive solid-state drives (SSDs) are an attractive place to store it \citep{behemoth}. The difficulty is knowing which rows to fetch in time. Engram derives addresses from token identities and can begin fetching as soon as those tokens are known \citep{engram}. Lngram uses hidden states to distinguish the same token sequence in different contexts \citep{lngram}, but must wait for the decoder to compute them.
+
+We use the preceding hidden state to select rows before sampling the current token. Two continuations of the same prefix must then share the same candidates, but can still weight them differently. We ask how much predictive benefit survives this restriction and whether the reader can exploit a larger table while reading the same number of rows.
+
+\paragraph{Contributions.}
+\begin{itemize}
+\renewcommand{\labelitemi}{$\bullet$}
+\item We introduce \emph{Shifted Latent Memory} (SLM), which selects memory rows one token in advance while conditioning the readout on the current token.
+\item We develop hierarchical PKM (H-PKM) to let rarely selected rows learn from updates to other rows. The hierarchy folds into a single table for inference.
+\item With 32 rows per read, a 1,024-fold expansion improves prediction for hierarchical SLM (SLM-H) but slightly degrades flat SLM (Figure~\ref{fig:main}). At 65,536 rows, they retain 79.2\% and 62.4\% of the gains of their respective current-token counterparts.
+\end{itemize}
+
+We leave the latency of asynchronous SSD retrieval to future work.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{address.pdf}
+\caption{\textbf{SLM and SLM-H.} (A) The previous state fixes the addresses and selection scores. The current state controls attention and gating. (B) In a $16^2$ table, the value of leaf $(13,6)$ sums the global vector, parent $(6,3)$ and leaf vector. The shaded block contains the four leaves sharing that parent. Indices start at zero.}
+\label{fig:method}
+\end{figure*}
+
+\section{Shifted Latent Memory}
+\label{sec:early}
+
+Let $h_t\in\R^d$ be the input to a decoder block at position $t$. SLM can request rows using $h_{t-1}$ before sampling $x_t$, then read them with $h_t$ to predict $x_{t+1}$ (Figure~\ref{fig:method}A). The selector uses $h_u$, with $u=t-1$ for SLM and $u=t$ for the control. SLM injects zero at the window start.
+
+\subsection{Product-Key Selection}
+
+We fix channel means $\mu$ and standard deviations $\sigma$ from training text to avoid using future positions, and split the query into two halves,
+\begin{equation}
+(q_u^1,q_u^2)=W_q\big((\norm(h_u)-\mu)/\sigma\big).
+\end{equation}
+Each of two banks contains $n$ learned subkeys. The score of row $(i,j)$ in the $n^2$-row table is
+\begin{equation}
+s_u(i,j)=\tau\big(\cos(q_u^1,K_i^1)+\cos(q_u^2,K_j^2)\big),
+\label{eq:score}
+\end{equation}
+where $\tau$ is a learned positive scale. We select the $k$ best pairs $I_t$ from the top $\min(n,k)$ subkeys on each axis \citep{pkm}. This search is exact up to ties. For any omitted subkey, at least $k$ alternatives score as well with the other coordinate fixed.
+
+\subsection{Contextual Readout}
+
+We adapt the grouped-query attention and zero-valued sink of \citet{lngram}. Head $a$ projects $\norm(h_t)$ to a query $Q_a$. Heads in group $g(a)$ share a projection of $\norm(E_r)$ to a key $B_{g(a),r}$ for each retrieved value $E_r$. The reader combines the query--key score with the selection score,
+\begin{align}
+\ell_{a,r}&=\frac{Q_a^\top B_{g(a),r}}{\sqrt{d_a}}+s_u(r)-c_u,\\
+c_u&=\sg\big(\max_{r'\in I_t}s_u(r')\big).
+\end{align}
+Here $\sg$ stops the gradient. The score bias lets the selector receive a gradient through the selected scores. A softmax over the $k$ logits and a learned sink logit $b_a$ yields weights $w_{a,r}$ and $w_{a,\emptyset}$. The sink returns zero.
+
+Head $a$ reads a disjoint channel slice $E_r^{(a)}$. With $R=\norm$, we combine the heads and apply a channel-wise gate.
+\begin{align}
+m_t &= \operatorname{concat}_a\Big(\sum_{r\in I_t} w_{a,r}E_r^{(a)}\Big),\\
+\alpha_t &= \operatorname{sigmoid}\big(W_g[R(h_t),R(m_t)]+b_g\big),\\
+h'_t &= h_t+\alpha_t\odot m_t .
+\end{align}
+All models use this reader. Advancing selection by one token commits both the addresses and their score biases before $x_t$ arrives.
+
+\subsection{Hierarchical Product-Key Memory}
+\label{sec:hier}
+
+As a flat table grows, each training example updates a smaller fraction of its values. Hierarchical product-key memory (H-PKM) lets an update to a coarse cell reach all its descendants. For a table of side $n$, a power of two, we use levels $\mathcal S_n=\{1\}\cup\{2^j:3\le j\le\log_2 n\}$ with parameters $V_s\in\R^{s\times s\times d}$. Each address determines one cell per level (Figure~\ref{fig:method}B),
+\begin{align}
+\pi_s(i,j)&=\big(\lfloor si/n\rfloor,\lfloor sj/n\rfloor\big),\\
+E_{i,j}&=\sum_{s\in\mathcal S_n} V_s[\pi_s(i,j)].
+\label{eq:sum}
+\end{align}
+Only $V_8$ is nonzero at initialization. Leaves in the same $8^2$ cell initially return the same vector but compete separately in the global top-$k$ search. The hierarchy changes how gradients propagate between rows and the effective step size of each row (Appendix~\ref{app:updates}).
+
+After training, we evaluate Eq.~\ref{eq:sum} once per leaf to obtain a flat table. Since Eq.~\ref{eq:score} is independent of the values, folding preserves the selected rows, their scores and the reader output in exact arithmetic. Conversely, setting all ancestors to zero recovers any flat table. Both parameterizations therefore represent the same functions at a given size. Training H-PKM requires $(4n^2-61)/3$ value rows, compared with $n^2$ after folding.
+
+\section{Experiments}
+\label{sec:design}
+
+\paragraph{Models.}
+We vary selection time independently of how we train the values. To measure the cost of early selection, we compare \textbf{SLM} with \textbf{PKM} for flat values and \textbf{SLM-H} with \textbf{H-PKM} for hierarchical values. All four retrieve 32 rows per eligible position and use the same reader architecture at the input to block 14 (zero-based) of frozen Qwen3-0.6B-Base \citep{qwen}.
+
+\paragraph{Training.}
+We train each model independently at six side lengths $n\in\{8,16,32,64,128,256\}$ on the same 17-domain subset of the Pile \citep{pile}. Each run uses 381 updates of 8,192 tokens (3.12M tokens), seed 42 and one NVIDIA L4. In a second sweep we scale the training length of SLM-H in proportion to the number of rows. We reuse the 4,096-row SLM-H run, so the two sweeps have a common point of comparison.
+
+All tables reside on the GPU. Hierarchical training incurs additional cost (Appendix~\ref{app:protocol}) but requires no extra value reads after folding.
+
+\paragraph{Evaluation.}
+We measure the reduction in validation negative log-likelihood (NLL) relative to the frozen decoder, $G=1000(2.114500-L)$ millinats per token, where $L$ is the model's mean NLL in nats. We evaluate 1,999,965 predictions in 1,955 nonoverlapping windows of length 1,024. Brackets give paired 95\% percentile intervals from 4,000 bootstrap draws over windows, except for the analysis of interior targets, where we resample source documents. These intervals capture variation across evaluation samples for fixed models. They do not account for variation across training seeds.
+
+\section{Results}
+
+\begin{table}[t]
+\caption{\textbf{Effect of expanding memory at 3.12M tokens.} The middle columns report NLL reductions from the frozen decoder in millinats per token. $\Delta$ is the gain from expansion with a paired 95\% interval. Higher is better.}
+\label{tab:effect}
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Model & 64 rows & 65,536 rows & $\Delta$ \\
+\midrule
+PKM & 8.99 & 11.71 & $2.72\ \scriptstyle[2.42,3.02]$\\
+SLM & 7.96 & 7.30 & $-0.66\ \scriptstyle[-0.87,-0.45]$\\
+\midrule
+H-PKM & 9.29 & 14.85 & $5.56\ \scriptstyle[5.14,5.96]$\\
+SLM-H & 8.19 & 11.76 & $3.57\ \scriptstyle[3.23,3.90]$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{SLM-H Benefits from Larger Tables at a Fixed Read Budget}
+
+SLM-H exhibits a familiar feature of dense Transformer scaling \citep{kaplan}. Validation loss generally falls as we add parameters, and the gains resume after a plateau between 1,024 and 4,096 rows (Figure~\ref{fig:main}). Here the Transformer itself is frozen. All the extra parameters belong to a memory queried one token in advance.
+
+A larger table allows different prefixes to draw on different learned vectors while each prediction still uses just 32 of them. Our smallest and largest folded tables occupy 128~KiB and 128~MiB in BF16, yet both supply just 64~KiB per token. If a one-token lead suffices to fetch those values from an SSD, inexpensive disk space could support further improvements in prediction at the same read budget.
+
+The same sparsity limits how often a row is selected during training. With $D$ tokens and $N$ rows, the nominal mean is $32D/N$, which falls from about 24,400 at 4,096 rows to 1,524 at 65,536 rows. The largest tables may therefore be undertrained.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{steps.pdf}
+\caption{\textbf{Gain from each fourfold expansion.} Points show the decrease in validation NLL at fixed training length. Bars give paired 95\% window intervals.}
+\label{fig:steps}
+\end{figure}
+
+\subsection{SLM-H Improves with Every Expansion at Matched Exposure per Row}
+
+Loss falls with every expansion when training tokens grow in proportion to capacity (Table~\ref{tab:exposure}). The plateau disappears because matching exposure cuts training at 1,024 rows from 381 to 95 updates. The resulting gap reflects a weaker baseline, since the 4,096-row model is unchanged.
+
+The largest table offers a direct test of undertraining. At 65,536 rows, training on 49.94M instead of 3.12M tokens lowers loss by 8.05 millinats per token $[7.52,8.59]$. Of the joint gain of 9.47 $[8.85,10.09]$ from 4,096 to 65,536 rows, only 1.42 comes from expansion at the original budget. A smaller table might also benefit from the extra data.
+
+\begin{table}[t]
+\caption{\textbf{Joint scaling of data and memory.} We train SLM-H with approximately 24,400 nominal selections per row. Inputs are in millions of tokens. Gain is the NLL reduction from the frozen decoder in millinats per token.}
+\label{tab:exposure}
+\centering
+\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Rows & Steps & Inputs & Gain & 95\% interval\\
+\midrule
+64 & 6 & 0.049 & $-0.735$ & $[-0.850,-0.623]$\\
+256 & 24 & 0.197 & 0.846 & $[0.775,0.919]$\\
+1,024 & 95 & 0.778 & 5.291 & $[4.993,5.592]$\\
+4,096 & 381 & 3.121 & 10.332 & $[9.712,10.926]$\\
+16,384 & 1,524 & 12.485 & 16.014 & $[15.031,16.985]$\\
+65,536 & 6,096 & 49.938 & 19.804 & $[18.626,20.946]$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{SLM-H Nearly Matches Flat PKM at 65,536 Rows}
+
+After 3.12M training tokens, two effects nearly cancel. Moving selection one token earlier costs flat PKM 4.41 millinats per token, almost exactly what SLM gains from hierarchical training (4.45). The value of seeing the current token becomes clear when both models use the hierarchy. H-PKM still leads SLM-H by 3.09 (Table~\ref{tab:effect}).
+
+\subsection{SLM-H Retains About 80\% of the H-PKM Gain}
+
+From 1,024 to 65,536 rows, the fraction of the table read per token falls by a factor of 64. Yet a simple rule of thumb holds. SLM-H retains about four fifths of the H-PKM gain over the frozen decoder (76.7--81.6\%, Appendix~\ref{app:timing}). Sharing candidates across continuations may account for some of the gap, though optimization may also contribute.
+
+\subsection{Flat SLM Shows No Net Gain from Expansion}
+
+Flat SLM improves with every expansion beyond 1,024 rows but never recovers the performance of its smallest table (Figure~\ref{fig:steps}). Does early selection itself prevent the model from exploiting the extra capacity?
+
+Folding SLM-H gives a counterexample. The resulting flat table achieves better predictions under exactly the same restriction. Learning such a table appears to be the difficulty. Since lowering the learning rate erased the advantage in a pilot, we cannot yet separate the effects of sharing updates and changing their magnitude (Appendix~\ref{app:updates}).
+
+\subsection{Text Boundaries Account for Most of SLM-H's Expansion Gain}
+
+Separators and the first 32 tokens of each chunk make up 2.57\% of targets but account for 62.5\% of the SLM-H expansion gain. The aggregate result therefore overstates the benefit within a passage.
+
+Excluding these targets and window starts post hoc reduces the gain from 3.57 to 1.29 millinats per token $[1.04,1.56]$ (Appendix~\ref{app:timing}).
+
+The four-fifths rule is less sensitive to this exclusion. At 65,536 rows, SLM-H retains 75.4\% of the H-PKM gain within passages, compared with 79.2\% overall.
+
+\section{Related Work}
+
+\paragraph{Retrieval in language models.}
+RETRO can retrieve after a chunk ends \citep{retro}, and Engram can address its memory directly from token identities \citep{engram}. Edge0 advances expert selection by one token to overlap transfers with computation \citep{edge}. With the same lead, SLM uses a reader adapted from Lngram v2 \citep{lngram} to suppress irrelevant rows once the current token arrives.
+
+\paragraph{Sparse and hierarchical memories.}
+Previous work studies how to add sparse memories to pretrained models \citep{resm} and how much capacity a training budget can support \citep{memory,laws}. We ask how these returns change when the selector sees a shorter prefix. Hierarchies can guide retrieval by narrowing the search to a cluster \citep{apple}. H-PKM uses path sums \citep{tree,ygg} to share parameters during training, preserving exact product-key search \citep{pkm}.
+
+\section{Conclusion}
+
+A decoder can commit to memory addresses one token early and still benefit from a larger table. In our experiments that benefit depended on how the values were trained, even though both training schemes yield the same architecture at inference. At 65,536 rows, hierarchical training let early retrieval preserve about four fifths of the gain available to a current-token selector.
+
+Whether a one-token lead suffices for SSD retrieval remains untested. Subkey search grows with capacity, and physical reads may exceed the requested bytes. We evaluated one frozen model with one seed on a validation set also used during development.
+
+\section*{Impact Statement}
+Large memories may retain sensitive training examples. Validation loss does not measure extraction risk. Our supplement contains aggregate losses and no corpus text.
+
+\section*{AI Disclosure}
+OpenAI Codex assisted with writing code, analyzing experiments, reviewing the literature, preparing figures and drafting this manuscript.
+
+
+\bibliographystyle{icmlnat}
+\bibliography{references}
+
+\onecolumn
+\appendix
+
+\section{Additional Results}
+\label{app:timing}
+
+\begin{table}[h]
+\centering
+\caption{\textbf{Fixed-budget results.} Gains are reductions in validation NLL from the frozen decoder in millinats per token. Cost is current gain minus early gain. Retention is the ratio of early to current gain with a paired 95\% interval. Flat compares SLM with PKM, hierarchical compares SLM-H with H-PKM. We compute all contrasts before rounding.}
+\label{tab:full}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Values & Rows & Early gain & Current gain & Cost & Retention (\%)\\
+\midrule
+Flat & 64 & 7.96 & 8.99 & 1.03 & 88.6 $[87.3,89.7]$\\
+& 256 & 6.76 & 8.92 & 2.16 & 75.8 $[74.4,77.1]$\\
+& 1,024 & 6.44 & 9.64 & 3.20 & 66.8 $[65.3,68.3]$\\
+& 4,096 & 6.86 & 10.31 & 3.46 & 66.5 $[65.0,67.9]$\\
+& 16,384 & 7.07 & 11.09 & 4.02 & 63.7 $[62.3,65.1]$\\
+& 65,536 & 7.30 & 11.71 & 4.41 & 62.4 $[60.9,63.7]$\\
+\midrule
+Hierarchical & 64 & 8.19 & 9.29 & 1.10 & 88.1 $[87.0,89.3]$\\
+& 256 & 9.10 & 10.71 & 1.61 & 85.0 $[83.8,86.2]$\\
+& 1,024 & 10.34 & 12.67 & 2.33 & 81.6 $[80.3,82.9]$\\
+& 4,096 & 10.33 & 13.46 & 3.13 & 76.7 $[75.6,77.9]$\\
+& 16,384 & 11.08 & 14.29 & 3.21 & 77.5 $[76.4,78.6]$\\
+& 65,536 & 11.76 & 14.85 & 3.09 & 79.2 $[78.0,80.3]$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Selection time.}
+At 65,536 rows, the cost of early selection for flat values is 4.41 millinats per token $[4.10,4.70]$. Switching from SLM to SLM-H recovers 4.45 $[4.14,4.76]$. Using unrounded losses, SLM-H gains 0.05 millinats per token $[-0.18,0.26]$ over PKM but trails H-PKM by 3.09 $[2.85,3.35]$ (Table~\ref{tab:full}). Switching both models to hierarchical values reduces the penalty by 1.31 $[1.08,1.54]$, or about 30\%.
+
+Both early selectors improve on the frozen decoder at all six sizes, and their current-token counterparts consistently achieve lower loss. SLM-H retention reaches 88.1\% and 85.0\% at 64 and 256 rows, where the reader sees half and one eighth of the table, respectively. The gap between SLM-H and H-PKM widens by 1.99 $[1.76,2.23]$ over the full expansion. Most of this change occurs at small sizes. In a post hoc comparison from 4,096 to 65,536 rows, SLM-H gains 1.42 millinats per token and H-PKM gains 1.39. The gap stays near 3.1 millinats per token, changing by $-0.04$ $[-0.23,0.17]$.
+
+\begin{table}[h]
+\caption{\textbf{Contributions to the gain from expanding from 64 to 65,536 rows.} Each contribution divides the group's total loss reduction by all 1,999,965 predictions. Units are millinats per token.}
+\label{tab:where}
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Target group & Count & SLM & SLM-H\\
+\midrule
+Separator & 1,558 & $-0.352$ & 0.673\\
+Chunk start & 49,877 & $-0.100$ & 1.556\\
+Other window start & 61,143 & $-0.108$ & 0.121\\
+Interior & 1,887,387 & $-0.095$ & 1.217\\
+\midrule
+All targets & 1,999,965 & $-0.656$ & 3.566\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Interior targets.}
+Table~\ref{tab:where} assigns targets to the first applicable group. We exclude separators, the first 32 tokens per chunk and the first 32 predictions per window. On these interior targets, expanding from 64 to 65,536 rows reduces SLM-H loss by 1.29 millinats per token $[1.04,1.56]$. Flat SLM shows little change ($-0.10$, $[-0.32,0.11]$). These estimates use the number of interior targets as the denominator, whereas Table~\ref{tab:where} uses all targets. At 65,536 rows, SLM-H and H-PKM gain 3.99 and 5.29 millinats per interior token, respectively, giving 75.4\% retention $[72.1,78.6]\%$. For each of 4,000 paired draws we resample 1,555 documents with replacement and recompute token-weighted means and their ratio over all retained targets.
+
+\paragraph{Interaction with the training scheme.}
+Does hierarchical training help early selection more than current selection as memory grows? On the packed stream it increases the expansion gain by 4.22 millinats per token for early selection and 2.83 for current selection. This difference of 1.39 $[1.09,1.69]$ falls to 0.253 $[-0.075,0.663]$ within passages. The interior analysis supports a gain from expanding SLM-H, but provides little evidence that early selection benefits disproportionately from hierarchical training.
+
+\clearpage
+\section{Training and Folding Hierarchical Values}
+\label{app:updates}
+
+Let $g_r=\partial\mathcal L/\partial E_r$ include the gradient through the attention keys. The gradient for a cell sums over its descendants,
+\begin{equation}
+\frac{\partial\mathcal L}{\partial V_s[b]} =
+\sum_{r:\,\pi_s(r)=b}g_r .
+\label{eq:chain}
+\end{equation}
+For one step of gradient descent at a common learning rate $\eta$, the resulting update to the effective value is
+\begin{align}
+\Delta E_r&=-\eta\sum_{r'} C(r,r')g_{r'},\\
+C(r,r')&=\sum_{s\in\mathcal S_n}
+\mathbf 1\{\pi_s(r)=\pi_s(r')\}.
+\label{eq:sharing}
+\end{align}
+The diagonal of $C$ counts levels and its off-diagonal entries count shared ancestors. With five levels, dividing the rate by five matches the diagonal coefficient of flat gradient descent but also weakens shared updates. Row-wise Adagrad further rescales each cell's gradient according to its own history.
+
+\paragraph{Pilot controls.}
+The 4,096-row pilot uses an RTX 4060 Laptop GPU with the same backbone, data order, global batch and step count. We compare only within the pilot since four microbatches of two windows alter the auxiliary losses.
+
+\paragraph{Learning rate.}
+Reducing the peak learning rate at each of the five levels from 0.1 to 0.02 changes the advantage of SLM-H over SLM from 3.70 $[3.43,3.97]$ to $-0.04$ $[-0.16,0.09]$ millinats per token. As Eq.~\ref{eq:sharing} illustrates, this intervention changes both the size of a row's own update and the contribution from other rows.
+
+\begin{table}[ht]
+\caption{\textbf{Masking levels in SLM-H.} We retain the indicated levels of one 4,096-row pilot at evaluation. Increases are in millinats per token relative to the unmasked model.}
+\label{tab:mask}
+\centering
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Levels kept & NLL & Increase\\
+\midrule
+All & 2.104313 & 0.000\\
+All except $1$ & 2.105154 & 0.840\\
+$1,8,16,32$ & 2.105584 & 1.271\\
+$1,8,16$ & 2.108052 & 3.739\\
+$1,8$ & 2.110442 & 6.129\\
+$1$ & 2.112944 & 8.630\\
+None & 2.114610 & 10.296\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Masking levels.}
+The gate and sink can modulate even a single shared vector. Yet retaining only the global vector preserves just 16\% of the SLM-H gain over an all-zero memory, while removing it preserves 92\% (Table~\ref{tab:mask}). Removing all levels finer than $8^2$ increases loss by 6.13 millinats per token. The reader therefore uses distinctions within coarse cells. Since masking changes both the values and the attention keys derived from them, these results cannot tell us which of the two matters more.
+
+\paragraph{Folding precision.}
+For two 4,096-row pilot checkpoints we repeat parent arrays to leaf resolution and sum in reader order (leaf, then sides 1, 8, 16 and 32). All rows match direct lookup exactly in FP32. Casting to BF16 yields relative Frobenius errors of 0.001671 for SLM-H and 0.001668 for H-PKM. All reported NLLs use the original multi-level computation.
+
+\clearpage
+\section{Replication Details}
+\label{app:protocol}
+\paragraph{Data and order.}
+We use the validation shard of \href{https://huggingface.co/datasets/monology/pile-uncopyrighted}{\texttt{monology/pile-uncopyrighted}} and complete records from the first 400,000,000 compressed bytes of the first training shard. We remove exact document overlaps after whitespace normalization, split documents near whitespace at about 16,000 characters and deduplicate sampled chunks. Sampling without domain reweighting (validation first) and appending end-of-text tokens yields 50,003,662 training and 2,002,787 validation tokens. We shuffle nonoverlapping 1,024-token training windows from a common random offset. Validation starts at zero and drops the incomplete final window.
+
+\paragraph{Training cost.}
+At 65,536 rows, SLM-H has 92.87M trainable parameters and takes 398 seconds for 381 updates on an L4, compared with 70.52M and 309 seconds for flat SLM. Folding removes the extra value rows for inference. At the same table size the two models then have the same lookup and readout computation.
+
+\paragraph{Budgets and evaluation.}
+The joint sweep adds five runs and reuses the 4,096-row run. Whole-step rounding and skipping the first position of each window give approximate exposure matching. We use seed 2026 for paired draws. Window losses use FP32 logits. The half-precision token files used for position analyses yield an expansion gain of 3.56649 for SLM-H versus 3.56615 from window sums. All masks share an uncompiled reference (NLL 2.104313).
+
+\paragraph{Calibration and initialization.}
+We calibrate on 64 evenly spaced training windows outside the step budget, adding $10^{-5}$ to each variance. The selector splits a 512-dimensional query into equal halves. We initialize $W_q$, flat values and $V_8$ with zero-mean Gaussian draws of standard deviation $d^{-1/2}$ ($d=1024$), using seed 1234 for $V_8$. Subkeys start uniform on $[-1/16,1/16]$. We unit-normalize subkeys and query halves and initialize $\tau=10$.
+
+The reader has eight query heads and two key heads ($d_a=64$), with 128 value channels per query head. The read key projection uses Gaussian initialization with seed 20261212. The read query projection, sink logits and gate parameters start at zero.
+
+\paragraph{Objective and optimizers.}
+We add two auxiliary terms to next-token cross-entropy, each weighted by 0.1. For each axis let $f_i$ denote the fraction of selected coordinates equal to $i$, and $p_i$ the average softmax probability of subkey $i$ under the scaled cosine scores on that axis. We average $n\sum_i f_i p_i$ across axes, following the load-balancing form of \citet{switch}. We detach the counts and the temperature in this term. For the other term let $C$ be the centered covariance of the unit query halves for one axis. We average $-\log((\tr C)^2/\|C\|_F^2)$ across axes. For early selection both terms use query positions 0 through 1,022. Neither term enters the forward prediction.
+
+We use AdamW for dense parameters with peak learning rate 0.001, moments $(0.9,0.999)$, no weight decay and gradient norm clipping at 1. The sparse optimizer coalesces gradients for each value row $v$, updates a scalar accumulator $A_v\leftarrow A_v+\|g_v\|_2^2/d$, and subtracts $\eta g_v/(\sqrt{A_v}+10^{-8})$ from that row. The main runs use a peak $\eta=0.1$ at every level. We compute updates in FP32 and stochastically round values to BF16 on writeback. Both schedules warm up linearly for $\min(200,\lfloor S/5\rfloor)$ steps given $S$ total steps, then follow a cosine schedule toward 10\% of the peak.
+\end{document}
+
