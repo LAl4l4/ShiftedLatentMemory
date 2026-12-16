@@ -1,4 +1,32 @@
-# Shifted Latent Memory：最小 kill-test
+# Shifted Latent Memory
+
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25298843.svg)](https://doi.org/10.5281/zenodo.25298843)
+
+Qiran Li (2026). [**Shifted Latent Memory: Scaling Product-Key Lookup One Token Ahead**](https://doi.org/10.5281/zenodo.25298844). Zenodo 预印本。
+
+[论文 PDF](output/pdf/Li-2026-Shifted-Latent-Memory-v1.2.pdf) · [统计复算说明](paper/v1.2/README.md) · [论文源码与分析材料 ZIP](output/pdf/Li-2026-Shifted-Latent-Memory-v1.2-source.zip)
+
+SLM 用前一个 token 的隐状态选出记忆行，再用当前隐状态为这些行分配权重。论文研究提前选择能保留多少预测收益，以及每次读取 32 行时，扩大记忆表能否进一步改善预测。
+
+## 引用
+
+引用本文实验结果时，请使用本次发布的版本 DOI。页首徽章链接到最新版本。
+
+```bibtex
+@misc{li2026shifted,
+  author    = {Li, Qiran},
+  title     = {{Shifted Latent Memory: Scaling Product-Key Lookup One Token Ahead}},
+  year      = {2026},
+  publisher = {Zenodo},
+  note      = {Preprint},
+  doi       = {10.5281/zenodo.25298844},
+  url       = {https://doi.org/10.5281/zenodo.25298844}
+}
+```
+
+## 早期探索实验（最小 kill-test）
+
+以下记录的是早期 PubMed 实验。预印本采用不同的语料、读取机制和训练预算，论文结果及复算方法见 [v1.2 分析材料](paper/v1.2/)。
 
 想法见 [IDEA.md](IDEA.md)。本阶段只回答一个问题：**用隐状态查询的记忆模块，把查询往前错开一步之后，它原本的收益还能保留多少？**
 分桶、SSD 卸载、Engram 都不在本阶段。
